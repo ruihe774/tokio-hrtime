@@ -7,10 +7,11 @@ use std::sync::Mutex;
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
-use windows::Win32::System::Threading::{
-    self, CreateWaitableTimerExW, RegisterWaitForSingleObject, SetWaitableTimer, UnregisterWaitEx,
-    INFINITE,
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::System::Threading::{
+    CreateWaitableTimerExW, RegisterWaitForSingleObject, SetWaitableTimer, UnregisterWaitEx,
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, TIMER_ALL_ACCESS, WT_EXECUTEINWAITTHREAD,
+    WT_EXECUTEONLYONCE,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,9 +19,17 @@ struct SendableHANDLE(HANDLE);
 
 unsafe impl Send for SendableHANDLE {}
 
+/// Panics with the last OS error if a Win32 `BOOL`-returning call failed.
+#[track_caller]
+fn check(ret: i32, what: &str) {
+    if ret == 0 {
+        panic!("failed to {what}: {}", std::io::Error::last_os_error());
+    }
+}
+
 fn set_waitable_timer(wt: HANDLE, ts: i64) {
-    unsafe { SetWaitableTimer(wt, &raw const ts, 0, None, None, false) }
-        .expect("failed to set waitable timer");
+    let ret = unsafe { SetWaitableTimer(wt, &raw const ts, 0, None, ptr::null(), 0) };
+    check(ret, "set waitable timer");
 }
 
 struct Capsule {
@@ -54,40 +63,49 @@ unsafe extern "system" fn timer_callback(capsule: *mut ffi::c_void, _: bool) {
 }
 
 fn create_waitable_timer() -> HANDLE {
-    unsafe {
+    let wt = unsafe {
         CreateWaitableTimerExW(
-            None,
-            None,
-            Threading::CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-            Threading::TIMER_ALL_ACCESS.0,
+            ptr::null(),
+            ptr::null(),
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+            TIMER_ALL_ACCESS,
         )
+    };
+    if wt.is_null() {
+        panic!(
+            "failed to create waitable timer: {}",
+            std::io::Error::last_os_error()
+        );
     }
-    .expect("failed to create waitable timer")
+    wt
 }
 
 unsafe fn start_waitable_timer(wt: HANDLE, capsule: Pin<&Mutex<Capsule>>, oneshot: bool) -> HANDLE {
-    let mut wh = HANDLE::default();
-    unsafe {
+    let mut wh: HANDLE = ptr::null_mut();
+    let ret = unsafe {
         RegisterWaitForSingleObject(
             &raw mut wh,
             wt,
             Some(timer_callback),
-            Some(ptr::from_ref(capsule.get_ref()) as _),
+            ptr::from_ref(capsule.get_ref()).cast(),
             INFINITE,
             if oneshot {
-                Threading::WT_EXECUTEONLYONCE | Threading::WT_EXECUTEINWAITTHREAD
+                WT_EXECUTEONLYONCE | WT_EXECUTEINWAITTHREAD
             } else {
-                Threading::WT_EXECUTEINWAITTHREAD
+                WT_EXECUTEINWAITTHREAD
             },
         )
-    }
-    .expect("failed to watch waitable timer");
+    };
+    check(ret, "watch waitable timer");
     wh
 }
 
 fn destroy_waitable_timer(wt: HANDLE, wh: HANDLE) {
-    unsafe { UnregisterWaitEx(wh, Some(INVALID_HANDLE_VALUE)) }.unwrap();
-    unsafe { CloseHandle(wt) }.unwrap();
+    check(
+        unsafe { UnregisterWaitEx(wh, INVALID_HANDLE_VALUE) },
+        "unregister wait",
+    );
+    check(unsafe { CloseHandle(wt) }, "close waitable timer");
 }
 
 fn make_duetime(deadline: Instant) -> i64 {
