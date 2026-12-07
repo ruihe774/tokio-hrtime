@@ -1,6 +1,6 @@
 [package]
 name = "tokio-hrtime"
-version = "0.1.7"
+version = "0.1.8"
 edition = "2021"
 rust-version = "1.82"
 license = "CC0-1.0"
