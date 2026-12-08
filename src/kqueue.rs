@@ -84,9 +84,15 @@ fn wait_kqueue(kq: libc::c_int) -> Option<isize> {
 
 fn create_kqueue() -> AsyncFd<File> {
     let kq = cvt(unsafe { libc::kqueue() }).expect("failed to create kqueue");
-    cvt(unsafe { libc::fcntl(kq, libc::F_SETFD, libc::FD_CLOEXEC) }).unwrap();
 
+    // Take ownership immediately so the fd is closed if anything below panics.
+    // SAFETY: `kq` is a freshly created kqueue that nothing else owns.
     let file = unsafe { File::from_raw_fd(kq) };
+    cvt(unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) }).unwrap();
+
+    // Sound because `File` owns a stable fd; `register_with_interest` is newer than
+    // our minimum tokio, so the deprecated constructor is kept.
+    #[allow(deprecated)]
     AsyncFd::with_interest(file, Interest::READABLE).unwrap()
 }
 

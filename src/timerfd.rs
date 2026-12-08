@@ -1,9 +1,7 @@
 use std::fs::File;
 use std::io::Read;
-use std::mem;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::ptr;
-use std::slice;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -33,9 +31,16 @@ fn make_timerfd(timerspec: libc::itimerspec, absolute: bool) -> AsyncFd<File> {
     })
     .expect("failed to create timerfd");
 
-    set_timefd(fd, timerspec, absolute);
-
+    // Take ownership immediately so the fd is closed if anything below panics.
+    // SAFETY: `fd` is a freshly created timerfd that nothing else owns.
     let file = unsafe { File::from_raw_fd(fd) };
+
+    set_timefd(file.as_raw_fd(), timerspec, absolute);
+
+    // `with_interest` is deprecated because `T: AsRawFd` does not promise a stable,
+    // owned fd. That is guaranteed for `File`, so it is sound here. The replacement,
+    // `register_with_interest`, is newer than our minimum tokio, so keep this.
+    #[allow(deprecated)]
     AsyncFd::with_interest(file, Interest::READABLE).unwrap()
 }
 
@@ -77,13 +82,11 @@ impl Timer {
             Poll::Ready(r) => {
                 let mut guard = r.expect("failed to poll timerfd");
                 guard.clear_ready();
-                let mut expirations = mem::MaybeUninit::<u64>::uninit();
-                match guard.get_inner().read(unsafe {
-                    slice::from_raw_parts_mut(expirations.as_mut_ptr().cast::<u8>(), 8)
-                }) {
+                let mut buf = [0u8; 8];
+                match guard.get_inner().read(&mut buf) {
                     Ok(size) => {
                         assert_eq!(size, 8);
-                        Poll::Ready(unsafe { expirations.assume_init() })
+                        Poll::Ready(u64::from_ne_bytes(buf))
                     }
                     Err(ref e) if e.raw_os_error() == Some(libc::EAGAIN) => Poll::Pending,
                     Err(e) => panic!("failed to read from timerfd: {e:?}"),
