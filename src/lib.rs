@@ -214,7 +214,7 @@ pub fn interval(period: Duration) -> Interval {
 
 struct Tick<'a>(&'a mut Interval);
 
-impl<'a> Future for Tick<'a> {
+impl Future for Tick<'_> {
     type Output = Instant;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
