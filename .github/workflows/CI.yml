@@ -10,14 +10,16 @@ jobs:
     strategy:
       matrix:
         os:
-          - ubuntu-latest
-          - windows-latest
+          - ubuntu-24.04
+          - windows-2022
           - macos-15-intel
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repo
-        uses: actions/checkout@v4
-      - name: Setup toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: actions/checkout@v7
+      - name: Run fmt check
+        run: cargo fmt --check
+      - name: Run clippy
+        run: cargo clippy --all-targets --all-features -- -Dwarnings
       - name: Run tests
         run: cargo test --features test,rt
