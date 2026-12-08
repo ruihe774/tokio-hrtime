@@ -104,6 +104,10 @@ impl Timer {
             match guard.get_inner().read(&mut buf) {
                 Ok(size) => {
                     assert_eq!(size, 8);
+                    // The read drained the counter. Clearing is safe against a
+                    // concurrent expiration: tokio only clears readiness that has
+                    // not been updated since this guard was obtained.
+                    guard.clear_ready();
                     return Poll::Ready(u64::from_ne_bytes(buf));
                 }
                 // The readiness was stale (e.g. the timer was reset after it fired).

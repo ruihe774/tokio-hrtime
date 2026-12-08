@@ -16,6 +16,10 @@
 //!   [`Interval::set_missed_tick_behavior`] panics if it is requested.
 //! - Each [`Sleep`], [`Timeout`] and [`Interval`] owns an OS timer object
 //!   (a file descriptor on Unix), created when it is constructed.
+//! - On Windows, wakers are invoked on a thread-pool wait thread, and dropping
+//!   a timer waits for its callback to finish. A waker must therefore not drop
+//!   the [`Sleep`], [`Timeout`] or [`Interval`] it was registered with from
+//!   inside `wake`, or it will deadlock. Wake the task and let it drop the timer.
 
 #![warn(clippy::pedantic)]
 #![warn(clippy::float_arithmetic)]
