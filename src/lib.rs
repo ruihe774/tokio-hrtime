@@ -103,6 +103,8 @@ impl Sleep {
 
     pub fn reset(&mut self, deadline: Instant) {
         self.timer.reset(Some(deadline), None);
+        self.deadline = deadline;
+        self.elapsed = false;
     }
 }
 
@@ -353,6 +355,23 @@ mod tests {
             let start = Instant::now();
             let duration = Duration::from_millis(100);
             sleep_until(start + duration).await;
+            let elapsed = start.elapsed();
+            assert!(elapsed.abs_diff(duration) < TOLERANCE);
+        }
+
+        async fn test_sleep_reset_after_elapsed() {
+            let duration = Duration::from_millis(100);
+            let mut timer = sleep(Duration::from_millis(10));
+            (&mut timer).await;
+            assert!(timer.is_elapsed());
+
+            let deadline = Instant::now() + duration;
+            let start = Instant::now();
+            timer.reset(deadline);
+            assert!(!timer.is_elapsed());
+            assert_eq!(timer.deadline(), deadline);
+            (&mut timer).await;
+            assert!(timer.is_elapsed());
             let elapsed = start.elapsed();
             assert!(elapsed.abs_diff(duration) < TOLERANCE);
         }
