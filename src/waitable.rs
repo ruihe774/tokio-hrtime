@@ -1,9 +1,11 @@
 use std::ffi;
+use std::io;
 use std::marker::PhantomPinned;
-use std::mem;
+use std::mem::{self, ManuallyDrop};
+use std::panic::{self, AssertUnwindSafe};
 use std::pin::Pin;
 use std::ptr;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
@@ -11,55 +13,97 @@ use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Threading::{
     CreateWaitableTimerExW, RegisterWaitForSingleObject, SetWaitableTimer, UnregisterWaitEx,
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, TIMER_ALL_ACCESS, WT_EXECUTEINWAITTHREAD,
-    WT_EXECUTEONLYONCE,
 };
+
+use crate::utils::schedule;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SendableHANDLE(HANDLE);
 
+// SAFETY: a `HANDLE` is an opaque kernel object identifier that may be used from any
+// thread; all mutation of the timer goes through `&mut Timer` or the capsule mutex.
 unsafe impl Send for SendableHANDLE {}
+unsafe impl Sync for SendableHANDLE {}
 
-/// Panics with the last OS error if a Win32 `BOOL`-returning call failed.
-#[track_caller]
-fn check(ret: i32, what: &str) {
+fn set_waitable_timer(wt: HANDLE, deadline: Instant) -> io::Result<()> {
+    let ts = make_duetime(deadline);
+    let ret = unsafe { SetWaitableTimer(wt, &raw const ts, 0, None, ptr::null(), 0) };
     if ret == 0 {
-        panic!("failed to {what}: {}", std::io::Error::last_os_error());
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
     }
 }
 
-fn set_waitable_timer(wt: HANDLE, ts: i64) {
-    let ret = unsafe { SetWaitableTimer(wt, &raw const ts, 0, None, ptr::null(), 0) };
-    check(ret, "set waitable timer");
+/// A relative due time (negative, in 100ns units), rounded up so the timer never
+/// fires before `deadline`. At least 100ns: a due time of 0 would mean absolute.
+fn make_duetime(deadline: Instant) -> i64 {
+    let ticks = deadline
+        .saturating_duration_since(Instant::now())
+        .as_nanos()
+        .div_ceil(100)
+        .max(1);
+    -i64::try_from(ticks).unwrap_or(i64::MAX)
 }
 
 struct Capsule {
     wt: SendableHANDLE,
     waker: Option<Waker>,
     expirations: u64,
+    /// The deadline currently armed.
     deadline: Instant,
     interval: Option<Duration>,
+    /// `false` once a one-shot timer has fired; later signals are ignored.
+    armed: bool,
+    /// An error from the callback, reported (as a panic) by the next poll.
+    error: Option<io::Error>,
     _pin: PhantomPinned,
 }
 
-fn reset_timer(capsule: &Mutex<Capsule>) {
-    let mut capsule = capsule.lock().unwrap();
+fn lock(capsule: &Mutex<Capsule>) -> MutexGuard<'_, Capsule> {
+    capsule
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
-    capsule.expirations += 1;
-
-    if let Some(waker) = capsule.waker.take() {
+fn on_signal(capsule: &Mutex<Capsule>) {
+    let waker = {
+        let mut capsule = lock(capsule);
+        if !capsule.armed {
+            return;
+        }
+        let now = Instant::now();
+        if now < capsule.deadline {
+            // Signalled early (clock skew) or by a stale arm: re-arm and wait.
+            match set_waitable_timer(capsule.wt.0, capsule.deadline) {
+                Ok(()) => return,
+                Err(e) => capsule.error = Some(e),
+            }
+        } else if let Some(interval) = capsule.interval {
+            let (expirations, next) = schedule(capsule.deadline, interval, now);
+            capsule.expirations = capsule.expirations.saturating_add(expirations);
+            capsule.deadline = next;
+            if let Err(e) = set_waitable_timer(capsule.wt.0, next) {
+                capsule.error = Some(e);
+            }
+        } else {
+            capsule.armed = false;
+            capsule.expirations = capsule.expirations.saturating_add(1);
+        }
+        capsule.waker.take()
+    };
+    // Wake outside the lock: a waker may poll the timer synchronously.
+    if let Some(waker) = waker {
         waker.wake();
-    }
-
-    if let Some(interval) = capsule.interval {
-        capsule.deadline += interval;
-        let ts = make_duetime(capsule.deadline);
-        set_waitable_timer(capsule.wt.0, ts);
     }
 }
 
 unsafe extern "system" fn timer_callback(capsule: *mut ffi::c_void, _: bool) {
-    let capsule: &Mutex<Capsule> = mem::transmute(capsule);
-    reset_timer(capsule);
+    // SAFETY: `capsule` points to the pinned capsule, which outlives the wait
+    // registration (it is only freed after `UnregisterWaitEx` has completed).
+    let capsule = unsafe { &*capsule.cast::<Mutex<Capsule>>() };
+    // A panic must not unwind into the OS thread pool, which would abort.
+    let _ = panic::catch_unwind(AssertUnwindSafe(|| on_signal(capsule)));
 }
 
 fn create_waitable_timer() -> HANDLE {
@@ -71,106 +115,118 @@ fn create_waitable_timer() -> HANDLE {
             TIMER_ALL_ACCESS,
         )
     };
-    if wt.is_null() {
-        panic!(
-            "failed to create waitable timer: {}",
-            std::io::Error::last_os_error()
-        );
-    }
+    assert!(
+        !wt.is_null(),
+        "failed to create waitable timer: {}",
+        io::Error::last_os_error()
+    );
     wt
 }
 
-unsafe fn start_waitable_timer(wt: HANDLE, capsule: Pin<&Mutex<Capsule>>, oneshot: bool) -> HANDLE {
+/// Registers a persistent wait on the (auto-reset) timer. The timer is re-armed
+/// by the callback or by `Timer::reset`, so a single registration is reused.
+///
+/// # Safety
+/// The wait must be unregistered (with `UnregisterWaitEx` blocking for callbacks)
+/// before `capsule` is freed.
+unsafe fn register_wait(wt: HANDLE, capsule: Pin<&Mutex<Capsule>>) -> io::Result<HANDLE> {
     let mut wh: HANDLE = ptr::null_mut();
     let ret = unsafe {
         RegisterWaitForSingleObject(
             &raw mut wh,
             wt,
             Some(timer_callback),
-            ptr::from_ref(capsule.get_ref()).cast(),
+            ptr::from_ref(capsule.get_ref()).cast_mut().cast(),
             INFINITE,
-            if oneshot {
-                WT_EXECUTEONLYONCE | WT_EXECUTEINWAITTHREAD
-            } else {
-                WT_EXECUTEINWAITTHREAD
-            },
+            WT_EXECUTEINWAITTHREAD,
         )
     };
-    check(ret, "watch waitable timer");
-    wh
-}
-
-fn destroy_waitable_timer(wt: HANDLE, wh: HANDLE) {
-    check(
-        unsafe { UnregisterWaitEx(wh, INVALID_HANDLE_VALUE) },
-        "unregister wait",
-    );
-    check(unsafe { CloseHandle(wt) }, "close waitable timer");
-}
-
-fn make_duetime(deadline: Instant) -> i64 {
-    -i64::try_from(
-        deadline
-            .saturating_duration_since(Instant::now())
-            .as_nanos()
-            .div_ceil(100),
-    )
-    .unwrap()
+    if ret == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(wh)
+    }
 }
 
 pub struct Timer {
     wt: SendableHANDLE,
     wh: SendableHANDLE,
-    capsule: Pin<Box<Mutex<Capsule>>>,
+    capsule: ManuallyDrop<Pin<Box<Mutex<Capsule>>>>,
 }
 
 impl Timer {
-    pub fn new(deadline: Option<Instant>, interval: Option<Duration>) -> Timer {
-        let deadline = deadline.unwrap_or_else(|| Instant::now() + interval.unwrap_or_default());
-        let ts = make_duetime(deadline);
+    pub fn new(deadline: Instant, interval: Option<Duration>) -> Timer {
         let wt = create_waitable_timer();
-        set_waitable_timer(wt, ts);
         let capsule = Box::pin(Mutex::new(Capsule {
             wt: SendableHANDLE(wt),
             waker: None,
             expirations: 0,
             deadline,
             interval,
+            armed: true,
+            error: None,
             _pin: PhantomPinned,
         }));
-        let wh = unsafe { start_waitable_timer(wt, capsule.as_ref(), interval.is_none()) };
+        let wh = set_waitable_timer(wt, deadline)
+            .and_then(|()| unsafe { register_wait(wt, capsule.as_ref()) });
+        let wh = match wh {
+            Ok(wh) => wh,
+            Err(e) => {
+                unsafe { CloseHandle(wt) };
+                panic!("failed to set up waitable timer: {e}");
+            }
+        };
         Timer {
             wt: SendableHANDLE(wt),
             wh: SendableHANDLE(wh),
-            capsule,
+            capsule: ManuallyDrop::new(capsule),
         }
     }
 
-    pub fn reset(&mut self, deadline: Option<Instant>, interval: Option<Duration>) {
-        *self = Timer::new(deadline, interval);
+    pub fn reset(&mut self, deadline: Instant, interval: Option<Duration>) {
+        // Reuse the handle and the wait registration; the registered waker is kept.
+        let mut capsule = lock(&self.capsule);
+        capsule.deadline = deadline;
+        capsule.interval = interval;
+        capsule.expirations = 0;
+        capsule.armed = true;
+        capsule.error = None;
+        if let Err(e) = set_waitable_timer(self.wt.0, deadline) {
+            panic!("failed to set waitable timer: {e}");
+        }
     }
 
     pub fn poll_expired(&mut self, cx: &mut Context<'_>) -> Poll<u64> {
-        let mut capsule = self.capsule.lock().unwrap();
+        let mut capsule = lock(&self.capsule);
+
+        if let Some(e) = capsule.error.take() {
+            panic!("failed to set waitable timer: {e}");
+        }
 
         let expirations = mem::replace(&mut capsule.expirations, 0);
-
-        if let Some(waker) = capsule.waker.as_mut() {
-            waker.clone_from(cx.waker());
-        } else {
-            capsule.waker = Some(cx.waker().clone());
-        }
-
         if expirations != 0 {
-            Poll::Ready(expirations)
-        } else {
-            Poll::Pending
+            return Poll::Ready(expirations);
         }
+
+        match &mut capsule.waker {
+            Some(waker) => waker.clone_from(cx.waker()),
+            waker @ None => *waker = Some(cx.waker().clone()),
+        }
+        Poll::Pending
     }
 }
 
 impl Drop for Timer {
     fn drop(&mut self) {
-        destroy_waitable_timer(self.wt.0, self.wh.0);
+        // Blocks until any running callback has completed. Never panic here.
+        if unsafe { UnregisterWaitEx(self.wh.0, INVALID_HANDLE_VALUE) } == 0 {
+            // The callback might still run, so the capsule and the timer handle it
+            // uses must stay alive: leak them rather than risk a use-after-free.
+            return;
+        }
+        unsafe {
+            CloseHandle(self.wt.0);
+            ManuallyDrop::drop(&mut self.capsule);
+        }
     }
 }

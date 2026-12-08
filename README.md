@@ -9,3 +9,9 @@ Sub-millisecond granularity is achieved with:
 - `kqueue` with `EVFILT_TIMER` in *BSD and Apple's Darwin;
   specifically, `NOTE_MACHTIME` is used in Darwin to obtain the similar resolution to GCD.
 - `CreateWaitableTimerEx` with `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` in Windows.
+
+Differences from `tokio::time`:
+- `MissedTickBehavior::Delay` is not implemented;
+  `Interval::set_missed_tick_behavior` panics if it is requested.
+- Each `Sleep`, `Timeout` and `Interval` owns an OS timer object
+  (a file descriptor on Unix), created when it is constructed.
