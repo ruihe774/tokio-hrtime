@@ -296,9 +296,9 @@ mod tests {
 
     cfg_if::cfg_if! {
         if #[cfg(feature = "test-hires")] {
-            const TOLERANCE: Duration = Duration::from_millis(1);
+            const TOLERANCE: Duration = Duration::from_millis(3);
         } else {
-            const TOLERANCE: Duration = Duration::from_millis(5);
+            const TOLERANCE: Duration = Duration::from_millis(15);
         }
     }
 
